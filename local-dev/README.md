@@ -2,7 +2,7 @@
 
 Runs the whole system for one tenant on this machine for manual testing. Central Identity runs once. The tenant gets its own ERP (backend with the bundled frontend), workflow-engine, PostgreSQL (separate `erp_db` and `workflow_db`) and Redis. This is not a deployment template: production uses the `infrastructure` repository (TLS, digest-pinned images, isolated networks, secret manager).
 
-Requires Docker with Compose and the sibling `erp`, `identity-service`, `workflow-engine` and `infrastructure` checkouts next to this `.github` checkout. No sibling repository is modified.
+Requires Docker with Compose and the sibling `erp`, `identity-service`, `workflow-engine` and `infrastructure` checkouts next to this `.github` checkout (plus `integration-hub` and `reporting-engine` for the optional [integrations profile](#e-documents-and-analytics-integrations-profile)). No sibling repository is modified.
 
 ```bash
 cd .github/local-dev
@@ -71,6 +71,36 @@ Then, in the ERP (http://localhost:8080):
 2. Create a leave type and a leave request for the employee, and send it for approval (**Onaya gönder**). The list shows "Yöneticide".
 3. The manager signs in at http://localhost:5173 and approves or rejects the task. They need the Identity role `WORKFLOW_USER`.
 4. Within about 5 s the ERP shows the request as approved or rejected.
+
+## E-documents and analytics (integrations profile)
+
+integration-hub and reporting-engine are optional. Turn them on with one line in `.env`:
+
+```bash
+./init-env.sh                                # adds HUB_* and REPORTING_* secrets to an existing .env
+echo COMPOSE_PROFILES=integrations >> .env
+docker compose up -d --build --wait          # the hub build downloads the pinned official GİB UBL-TR packages
+```
+
+With an existing database volume, also create their databases once. The script is idempotent:
+`docker compose exec postgres bash /opt/erp-ops/ensure-integration-databases.sh`.
+
+The same `COMPOSE_PROFILES` value also sets the ERP's `ERP_EDOCUMENT_HUB_URL` and `ERP_REPORTING_URL`. Without it, e-documents stay QUEUED and the analytics pages answer `analytics-not-configured`. Use `.env`, not `--profile` on the command line, or the ERP won't get the two URLs.
+
+| Service | Address (inside the shared namespace) | Notes |
+| --- | --- | --- |
+| integration-hub | `http://localhost:8090` | Provider `simulator` only, never GİB or a vendor. Its outcome depends on the buyer tax ID's last digit (integration-hub README). Own database `hub_db`. |
+| reporting-engine | `http://localhost:8095` | Ingests the ERP source API every 30 s. Own database `reporting_db`. |
+
+- **Identity provisioning:** Identity registers `integration-hub-<tenant_key>-service` and `reporting-engine-<tenant_key>-service` with the secrets from `.env`.
+- **Code mapping:** the hub's UBL-TR code mapping (`configs.ubl-tr-mapping` in `compose.yaml`) covers the units and tax codes of the seed data and the demo dataset. If you add a unit or tax code, map it there; otherwise the hub answers `unmapped-code`.
+- **Not published:** neither service is published on the host. Both need Identity service tokens.
+
+To try e-documents after `seed-test-data.py`:
+1. In the ERP, open **E-belgeler**.
+2. Fill the company profile and enable it.
+3. Add the number series `edocument.invoice` with a GİB pattern such as `EFT{YYYY}{SEQ}` (padding 9).
+4. Prepare a posted invoice. Within seconds it reaches DELIVERED, or ACCEPTED for a commercial-profile e-Fatura.
 
 ## Known limitations
 

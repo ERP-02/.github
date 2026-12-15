@@ -27,7 +27,7 @@ services:
     command: ["postgres", "-c", "password_encryption=scram-sha-256", "-c", "max_connections=300"]
     secrets: [postgres_superuser_password, identity_db_password, erp_db_password, workflow_db_password,
               workflow_owner_db_password, workflow_scheduler_db_password, workflow_projector_db_password,
-              workflow_archiver_db_password]
+              workflow_archiver_db_password, hub_db_password, reporting_db_password]
     volumes:
       - postgres_data:/var/lib/postgresql
       # identity_db/identity_app: the infrastructure Identity init script, unchanged.
@@ -35,6 +35,8 @@ services:
       # erp_db/erp_app, then workflow_db through the infrastructure tenant-stack script (workflow-engine's role layout).
       - ./postgres-init/20-tenant-databases.sh:/docker-entrypoint-initdb.d/20-tenant-databases.sh:ro
       - ../../infrastructure/tenant-stack/postgres-ops/ensure-workflow-roles.sh:/opt/erp-ops/ensure-workflow-roles.sh:ro
+      # hub_db/hub_app and reporting_db/reporting_app (idempotent; also for an existing volume, see README).
+      - ./postgres-init/ensure-integration-databases.sh:/opt/erp-ops/ensure-integration-databases.sh:ro
     ports: ["127.0.0.1:${LOCAL_POSTGRES_PORT:-15432}:5432"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
@@ -84,6 +86,8 @@ services:
       - { source: identity_service_client_secret, target: /run/provisioning/identity-service }
       - { source: local_admin_password, target: /run/provisioning/admin-password }
       - { source: workflow_bff_client_secret, target: /run/provisioning/workflow-bff }
+      - { source: hub_service_client_secret, target: /run/provisioning/integration-hub-service }
+      - { source: reporting_service_client_secret, target: /run/provisioning/reporting-engine-service }
     configs:
       - { source: provisioning, target: /run/provisioning/provisioning.json }
     # The shared namespace's published ports: Identity issuer, the ERP entry point and the ERP-facing workflow API.
@@ -124,6 +128,10 @@ services:
       # HR leave approval in the workflow (ADR-0016). Publish the definition once (README); empty = approval in ERP.
       ERP_HR_LEAVE_WORKFLOW_DEFINITION: ${LOCAL_HR_LEAVE_WORKFLOW_DEFINITION-hr-leave-approval}
       ERP_HR_LEAVE_WORKFLOW_POLL_MS: "5000"
+      # integration-hub and reporting-engine run only with COMPOSE_PROFILES=integrations in .env (README). Without them
+      # both stay empty: e-documents wait QUEUED and the analytics pages answer analytics-not-configured.
+      ERP_EDOCUMENT_HUB_URL: ${COMPOSE_PROFILES:+http://localhost:8090}
+      ERP_REPORTING_URL: ${COMPOSE_PROFILES:+http://localhost:8095}
       SERVER_ADDRESS: 0.0.0.0
       SERVER_PORT: "8080"
       # No observability stack here; see ../../infrastructure/compose.observability.yaml if needed.
@@ -190,6 +198,72 @@ services:
       retries: 30
       start_period: 60s
 
+  # integration-hub (e-document-v1) with the deterministic simulator provider only: nothing reaches GİB or a vendor.
+  # The UBL-TR code mapping (configs below) covers the units and tax codes of the local seed data and the demo dataset.
+  integration-hub:
+    <<: *restart
+    profiles: [integrations]
+    image: erp02-local/integration-hub
+    build:
+      context: ../../integration-hub   # its root Dockerfile (integration-hub#18); the build downloads the pinned GİB packages
+    network_mode: "service:identity"
+    depends_on:
+      postgres: { condition: service_healthy }
+      identity: { condition: service_healthy }
+    environment:
+      HUB_TENANT_ID: ${LOCAL_TENANT_ID:-00000000-0000-4000-8000-000000000001}
+      HUB_TENANT_KEY: ${LOCAL_TENANT_KEY:-local}
+      HUB_IDENTITY_ISSUER: http://localhost:9000
+      HUB_ERP_BASE_URL: http://localhost:8080
+      HUB_PROVIDER: simulator
+      HUB_PROVIDER_POLL_INTERVAL: 10s
+      HUB_DB_URL: jdbc:postgresql://postgres:5432/hub_db
+      HUB_DB_USERNAME: hub_app
+      SERVER_PORT: "8090"
+      MANAGEMENT_TRACING_EXPORT_OTLP_ENABLED: "false"
+      SPRING_CONFIG_IMPORT: configtree:/run/secrets/,file:/run/config/ubl-tr-mapping.yaml
+    secrets:
+      - { source: hub_db_password, target: HUB_DB_PASSWORD }
+      - { source: hub_service_client_secret, target: HUB_SERVICE_CLIENT_SECRET }
+    configs:
+      - { source: ubl-tr-mapping, target: /run/config/ubl-tr-mapping.yaml }
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8090 && printf 'GET /actuator/health/readiness HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 40s
+
+  # reporting-engine (analytics-v1): ingests the ERP source API and answers the ERP's KPI queries.
+  reporting-engine:
+    <<: *restart
+    profiles: [integrations]
+    image: erp02-local/reporting-engine
+    build:
+      context: ../../reporting-engine   # its root Dockerfile (reporting-engine#23)
+    network_mode: "service:identity"
+    depends_on:
+      postgres: { condition: service_healthy }
+      identity: { condition: service_healthy }
+    environment:
+      REPORTING_TENANT_ID: ${LOCAL_TENANT_ID:-00000000-0000-4000-8000-000000000001}
+      REPORTING_TENANT_KEY: ${LOCAL_TENANT_KEY:-local}
+      REPORTING_IDENTITY_ISSUER: http://localhost:9000
+      REPORTING_ERP_BASE_URL: http://localhost:8080
+      REPORTING_DB_URL: jdbc:postgresql://postgres:5432/reporting_db
+      REPORTING_DB_USERNAME: reporting_app
+      SERVER_PORT: "8095"
+      SPRING_CONFIG_IMPORT: configtree:/run/secrets/
+    secrets:
+      - { source: reporting_db_password, target: REPORTING_DB_PASSWORD }
+      - { source: reporting_service_client_secret, target: REPORTING_SERVICE_CLIENT_SECRET }
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8095 && printf 'GET /actuator/health/readiness HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 40s
+
   workflow-web:
     <<: *restart
     image: erp02-local/workflow-web
@@ -204,6 +278,17 @@ services:
     ports: ["127.0.0.1:5173:80"]
 
 configs:
+  # integration-hub's tenant code mapping (integration-hub docs/ubl-tr-versions.md): ERP unit and tax codes of the
+  # local seed data -> official UnitCodeList / TaxType values. A code missing here makes the hub answer unmapped-code.
+  ubl-tr-mapping:
+    content: |
+      hub:
+        ubl-tr:
+          mapping:
+            version: "local-1"
+            units: { PCS: C62, KG: KGM, H: HUR, KM: KMT, BOX10: BX, M: MTR, L: LTR }
+            tax-categories: { KDV20: "0015", KDV10: "0015", KDV1: "0015", KDV0: "0015" }
+
   # Applied idempotently by Identity at every start: the tenant, its BFF/service clients and one admin user.
   provisioning:
     content: |
@@ -217,7 +302,9 @@ configs:
           "bff_client_secret_file": "/run/provisioning/erp-bff",
           "service_client_secret_file": "/run/provisioning/erp-service",
           "workflow_base_url": "http://localhost:5173",
-          "workflow_bff_client_secret_file": "/run/provisioning/workflow-bff"
+          "workflow_bff_client_secret_file": "/run/provisioning/workflow-bff",
+          "integration_hub_client_secret_file": "/run/provisioning/integration-hub-service",
+          "reporting_engine_client_secret_file": "/run/provisioning/reporting-engine-service"
         }],
         "identity_service_client_secret_file": "/run/provisioning/identity-service",
         "users": [{
@@ -268,6 +355,10 @@ secrets:
   workflow_bff_client_secret: { environment: WORKFLOW_BFF_CLIENT_SECRET }
   workflow_bff_session_encryption_password: { environment: WORKFLOW_BFF_SESSION_ENCRYPTION_PASSWORD }
   workflow_bff_session_encryption_salt: { environment: WORKFLOW_BFF_SESSION_ENCRYPTION_SALT }
+  hub_db_password: { environment: HUB_DB_PASSWORD }
+  hub_service_client_secret: { environment: HUB_SERVICE_CLIENT_SECRET }
+  reporting_db_password: { environment: REPORTING_DB_PASSWORD }
+  reporting_service_client_secret: { environment: REPORTING_SERVICE_CLIENT_SECRET }
 
 volumes:
   postgres_data:
